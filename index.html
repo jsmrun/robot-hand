@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>InMoov Hand Kinematics & Telemetry</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+      }
+      body {
+        background: #0d0e11;
+        color: #f1f3f5;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        gap: 16px;
+      }
+      header {
+        width: 100%;
+        max-width: 960px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        background: #16181d;
+        border: 1px solid #262932;
+        padding: 12px 18px;
+        border-radius: 10px;
+      }
+      .title {
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0.4px;
+      }
+      .subtitle {
+        font-size: 12px;
+        color: #8c92a4;
+      }
+      .controls {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+      }
+      button {
+        background: #232730;
+        color: #f1f3f5;
+        border: 1px solid #363b47;
+        padding: 8px 14px;
+        border-radius: 6px;
+        font-size: 13px;
+        cursor: pointer;
+        transition: 0.15s;
+      }
+      button:hover {
+        background: #2e333f;
+      }
+      button.primary {
+        background: #f1f3f5;
+        color: #0d0e11;
+        font-weight: 600;
+        border: none;
+      }
+      button.primary:hover {
+        background: #dce0e6;
+      }
+      button.connected {
+        background: #198754;
+        color: #fff;
+        border: none;
+      }
+
+      .workspace {
+        display: grid;
+        grid-template-columns: 640px 280px;
+        gap: 16px;
+        max-width: 960px;
+      }
+      @media (max-width: 960px) {
+        .workspace {
+          grid-template-columns: 1fr;
+          width: 100%;
+        }
+      }
+      .card {
+        position: relative;
+        background: #16181d;
+        border: 1px solid #262932;
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      video {
+        display: none;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      .hud-pill {
+        position: absolute;
+        top: 12px;
+        left: 12px;
+        background: rgba(13, 14, 17, 0.78);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        padding: 6px 12px;
+        border-radius: 6px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 13px;
+        letter-spacing: 0.5px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div>
+        <div class="title">INMOOV HAND KINEMATICS TELEMETRY</div>
+        <div class="subtitle" id="modelStatus">
+          Loading MediaPipe 3D Hand Landmarker...
+        </div>
+      </div>
+      <div class="controls">
+        <button id="startCamBtn" class="primary" disabled>Start Camera</button>
+        <button id="connectSerialBtn">Connect Arduino (USB)</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- Left: Live Webcam + Minimal White Skeleton -->
+      <div class="card">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="camCanvas" width="640" height="480"></canvas>
+        <div class="hud-pill" id="telemetryText">STATUS: STANDBY</div>
+      </div>
+
+      <!-- Right: Virtual Actuator Twin -->
+      <div class="card">
+        <canvas id="simCanvas" width="280" height="480"></canvas>
+      </div>
+    </div>
+
+    <script type="module">
+      import {
+        FilesetResolver,
+        HandLandmarker,
+      } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
+      const video = document.getElementById("webcam");
+      const camCanvas = document.getElementById("camCanvas");
+      const camCtx = camCanvas.getContext("2d");
+      const simCanvas = document.getElementById("simCanvas");
+      const simCtx = simCanvas.getContext("2d");
+      const telemetryText = document.getElementById("telemetryText");
+      const modelStatus = document.getElementById("modelStatus");
+      const startCamBtn = document.getElementById("startCamBtn");
+      const connectSerialBtn = document.getElementById("connectSerialBtn");
+
+      let handLandmarker = null;
+      let serialWriter = null;
+      let lastVideoTime = -1;
+      let smoothedServos = [180, 180, 180, 180, 180, 90];
+      const SMOOTHING = 0.35;
+
+      const HAND_CONNECTIONS = [
+        [0, 1],
+        [1, 2],
+        [2, 3],
+        [3, 4],
+        [0, 5],
+        [5, 6],
+        [6, 7],
+        [7, 8],
+        [5, 9],
+        [9, 10],
+        [10, 11],
+        [11, 12],
+        [9, 13],
+        [13, 14],
+        [14, 15],
+        [15, 16],
+        [13, 17],
+        [0, 17],
+        [17, 18],
+        [18, 19],
+        [19, 20],
+      ];
+
+      // 1. Initialize MediaPipe HandLandmarker from CDN
+      async function initMediaPipe() {
+        const vision = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm",
+        );
+        handLandmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: {
+            modelAssetPath:
+              "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+            delegate: "GPU",
+          },
+          runningMode: "VIDEO",
+          numHands: 1,
+          minHandDetectionConfidence: 0.75,
+          minTrackingConfidence: 0.75,
+        });
+        modelStatus.textContent =
+          "Model Ready • 6-DOF (T, I, M, R, P, Wrist Pitch)";
+        startCamBtn.disabled = false;
+      }
+
+      // 2. Math Helpers (Identical to Python 3D World Logic)
+      function getJointAngle(a, b, c) {
+        const ba = [a.x - b.x, a.y - b.y, a.z - b.z];
+        const bc = [c.x - b.x, c.y - b.y, c.z - b.z];
+        const dot = ba[0] * bc[0] + ba[1] * bc[1] + ba[2] * bc[2];
+        const magBA = Math.hypot(...ba);
+        const magBC = Math.hypot(...bc);
+        if (magBA * magBC === 0) return 180.0;
+        const cosAngle = Math.max(-1, Math.min(1, dot / (magBA * magBC)));
+        return (Math.acos(cosAngle) * 180) / Math.PI;
+      }
+
+      function mapRange(val, inMin, inMax, outMin = 0, outMax = 180) {
+        const clamped = Math.max(inMin, Math.min(inMax, val));
+        return Math.round(
+          outMin + ((clamped - inMin) * (outMax - outMin)) / (inMax - inMin),
+        );
+      }
+
+      // 3. Virtual Robotic Hand & Wrist Gauge Renderer
+      function drawVirtualTwin(servos) {
+        const [t, i, m, r, p, wrist] = servos;
+        const w = simCanvas.width;
+        const h = simCanvas.height;
+        const cx = w / 2;
+
+        simCtx.fillStyle = "#16181d";
+        simCtx.fillRect(0, 0, w, h);
+
+        simCtx.fillStyle = "#d0d4de";
+        simCtx.font = "600 13px system-ui";
+        simCtx.fillText("VIRTUAL ACTUATOR TWIN", 24, 32);
+
+        simCtx.strokeStyle = "#2b2f3a";
+        simCtx.beginPath();
+        simCtx.moveTo(20, 44);
+        simCtx.lineTo(w - 20, 44);
+        simCtx.stroke();
+
+        // Wrist Pitch Side-View Indicator
+        const wx = cx,
+          wy = 135;
+        simCtx.strokeStyle = "#6c7280";
+        simCtx.lineWidth = 4;
+        simCtx.beginPath();
+        simCtx.moveTo(wx - 55, wy);
+        simCtx.lineTo(wx, wy);
+        simCtx.stroke();
+
+        const pitchRad = ((wrist - 90) * 0.6 * Math.PI) / 180;
+        const px = wx + 55 * Math.cos(pitchRad);
+        const py = wy - 55 * Math.sin(pitchRad);
+
+        simCtx.strokeStyle = "#ffffff";
+        simCtx.beginPath();
+        simCtx.moveTo(wx, wy);
+        simCtx.lineTo(px, py);
+        simCtx.stroke();
+
+        simCtx.fillStyle = "#ffffff";
+        simCtx.beginPath();
+        simCtx.arc(wx, wy, 4, 0, Math.PI * 2);
+        simCtx.fill();
+
+        simCtx.fillStyle = "#9aa0b0";
+        simCtx.font = "12px monospace";
+        simCtx.fillText(
+          `WRIST PITCH: ${String(wrist).padStart(3, "0")}°`,
+          62,
+          180,
+        );
+
+        // Palm Block
+        const palmTop = 260,
+          palmBot = 355;
+        simCtx.fillStyle = "#262932";
+        simCtx.strokeStyle = "#8c92a4";
+        simCtx.lineWidth = 1.5;
+        simCtx.fillRect(cx - 50, palmTop, 100, palmBot - palmTop);
+        simCtx.strokeRect(cx - 50, palmTop, 100, palmBot - palmTop);
+
+        // 4 Fingers
+        const fingers = [
+          ["I", i, cx - 36, 82],
+          ["M", m, cx - 12, 90],
+          ["R", r, cx + 12, 84],
+          ["P", p, cx + 36, 68],
+        ];
+
+        fingers.forEach(([label, deg, bx, fullLen]) => {
+          const ratio = deg / 180;
+          const curLen = fullLen * (ratio * 1.35 - 0.35);
+          const tipY = palmTop - curLen;
+          const midY = palmTop - curLen / 2;
+
+          simCtx.strokeStyle = "#ffffff";
+          simCtx.lineWidth = 3;
+          simCtx.beginPath();
+          simCtx.moveTo(bx, palmTop);
+          simCtx.lineTo(bx, midY);
+          simCtx.lineTo(bx, tipY);
+          simCtx.stroke();
+
+          [palmTop, midY, tipY].forEach((jy) => {
+            simCtx.fillStyle = "#ffffff";
+            simCtx.beginPath();
+            simCtx.arc(bx, jy, 3, 0, Math.PI * 2);
+            simCtx.fill();
+          });
+
+          simCtx.fillStyle = "#9aa0b0";
+          simCtx.fillText(label, bx - 4, palmBot + 20);
+        });
+
+        // Thumb
+        const tbX = cx - 50,
+          tbY = palmBot - 24;
+        const tRatio = t / 180;
+        const ttX = tbX - 50 * (tRatio * 1.4 - 0.4);
+        const ttY = tbY - 28 * tRatio;
+
+        simCtx.strokeStyle = "#ffffff";
+        simCtx.lineWidth = 3;
+        simCtx.beginPath();
+        simCtx.moveTo(tbX, tbY);
+        simCtx.lineTo(ttX, ttY);
+        simCtx.stroke();
+
+        simCtx.fillStyle = "#9aa0b0";
+        simCtx.fillText("T", cx - 74, palmBot - 14);
+      }
+
+      // 4. Webcam & Real-Time Loop
+      startCamBtn.addEventListener("click", async () => {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: 640, height: 480 },
+        });
+        video.srcObject = stream;
+        video.addEventListener("loadeddata", predictWebcam);
+        startCamBtn.textContent = "Camera Active";
+        startCamBtn.disabled = true;
+      });
+
+      async function predictWebcam() {
+        const w = camCanvas.width;
+        const h = camCanvas.height;
+
+        if (video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          const result = handLandmarker.detectForVideo(
+            video,
+            performance.now(),
+          );
+
+          // Draw mirrored webcam video
+          camCtx.save();
+          camCtx.scale(-1, 1);
+          camCtx.drawImage(video, -w, 0, w, h);
+          camCtx.restore();
+
+          if (
+            result.landmarks?.length > 0 &&
+            result.worldLandmarks?.length > 0
+          ) {
+            // Mirror X coordinates to match mirrored canvas
+            const screenLm = result.landmarks[0].map((pt) => ({
+              x: 1 - pt.x,
+              y: pt.y,
+              z: pt.z,
+            }));
+            const worldLm = result.worldLandmarks[0];
+
+            // Thin anti-aliased white skeleton lines
+            camCtx.strokeStyle = "#ffffff";
+            camCtx.lineWidth = 1.2;
+            for (const [sIdx, eIdx] of HAND_CONNECTIONS) {
+              camCtx.beginPath();
+              camCtx.moveTo(screenLm[sIdx].x * w, screenLm[sIdx].y * h);
+              camCtx.lineTo(screenLm[eIdx].x * w, screenLm[eIdx].y * h);
+              camCtx.stroke();
+            }
+
+            // Precision joint nodes
+            for (const pt of screenLm) {
+              camCtx.fillStyle = "#141416";
+              camCtx.beginPath();
+              camCtx.arc(pt.x * w, pt.y * h, 3.5, 0, Math.PI * 2);
+              camCtx.fill();
+
+              camCtx.fillStyle = "#ffffff";
+              camCtx.beginPath();
+              camCtx.arc(pt.x * w, pt.y * h, 1.8, 0, Math.PI * 2);
+              camCtx.fill();
+            }
+
+            const rawServos = [];
+            const thumbDist = Math.hypot(
+              worldLm[4].x - worldLm[17].x,
+              worldLm[4].y - worldLm[17].y,
+              worldLm[4].z - worldLm[17].z,
+            );
+            rawServos.push(mapRange(thumbDist, 0.04, 0.11));
+
+            const chains = [
+              [0, 5, 6, 8],
+              [0, 9, 10, 12],
+              [0, 13, 14, 16],
+              [0, 17, 18, 20],
+            ];
+            for (const [wrist, mcp, pip, tip] of chains) {
+              const a1 = getJointAngle(
+                worldLm[wrist],
+                worldLm[mcp],
+                worldLm[pip],
+              );
+              const a2 = getJointAngle(
+                worldLm[mcp],
+                worldLm[pip],
+                worldLm[tip],
+              );
+              rawServos.push(mapRange((a1 + a2) / 2, 75, 172));
+            }
+
+            const dy = worldLm[0].y - worldLm[9].y;
+            const dz = worldLm[9].z - worldLm[0].z;
+            const pitchDeg = (Math.atan2(dz, dy) * 180) / Math.PI;
+            rawServos.push(mapRange(pitchDeg, -45, 45, 0, 180));
+
+            for (let i = 0; i < 6; i++) {
+              smoothedServos[i] = Math.round(
+                smoothedServos[i] * (1 - SMOOTHING) + rawServos[i] * SMOOTHING,
+              );
+            }
+
+            const [t, i, m, r, p, wristVal] = smoothedServos;
+            const pad = (n) => String(n).padStart(3, "0");
+            telemetryText.textContent = `T:${pad(t)}  I:${pad(i)}  M:${pad(m)}  R:${pad(r)}  P:${pad(p)}  W:${pad(wristVal)}`;
+
+            // Send over Web Serial if Arduino is connected
+            if (serialWriter) {
+              const encoder = new TextEncoder();
+              serialWriter
+                .write(encoder.encode(smoothedServos.join(",") + "\n"))
+                .catch(() => {});
+            }
+          } else {
+            telemetryText.textContent = "STATUS: STANDBY";
+          }
+        }
+
+        drawVirtualTwin(smoothedServos);
+        requestAnimationFrame(predictWebcam);
+      }
+
+      // 5. Optional Web Serial Connection (Direct Chrome/Edge -> Arduino USB)
+      connectSerialBtn.addEventListener("click", async () => {
+        if (!("serial" in navigator)) {
+          alert("Web Serial is only supported in desktop Chrome or Edge.");
+          return;
+        }
+        try {
+          const port = await navigator.serial.requestPort();
+          await port.open({ baudRate: 115200 });
+          serialWriter = port.writable.getWriter();
+          connectSerialBtn.textContent = "Arduino Connected";
+          connectSerialBtn.classList.add("connected");
+        } catch (err) {
+          console.log("Serial connection cancelled:", err);
+        }
+      });
+
+      drawVirtualTwin(smoothedServos);
+      initMediaPipe();
+    </script>
+  </body>
+</html>
