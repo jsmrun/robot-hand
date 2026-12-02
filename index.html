@@ -340,7 +340,7 @@
           minTrackingConfidence: 0.75,
         });
         modelStatus.textContent =
-          "Model Ready • 6-DOF (T, I, M, R, P, Wrist)";
+          "Model Ready • 6-DOF (T, I, M, R, P, Wrist Pitch)";
         startCamBtn.disabled = false;
       }
 
@@ -370,7 +370,7 @@
         const h = simCanvas.height;
         const cx = w / 2;
 
-        simCtx.fillStyle = "#181a1d";
+        simCtx.fillStyle = "#16181d";
         simCtx.fillRect(0, 0, w, h);
 
         simCtx.fillStyle = "#d0d4de";
@@ -419,7 +419,7 @@
         // Palm Block
         const palmTop = 260,
           palmBot = 355;
-        simCtx.fillStyle = "#202328";
+        simCtx.fillStyle = "#262932";
         simCtx.strokeStyle = "#8c92a4";
         simCtx.lineWidth = 1.5;
         simCtx.fillRect(cx - 50, palmTop, 100, palmBot - palmTop);
